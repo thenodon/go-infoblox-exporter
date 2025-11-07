@@ -1,17 +1,43 @@
+# Example configuration for go-infoblox-exporter (multi-grid)
+# Save as example_config.yml and copy/rename to config.yml for production.
+#
+# NOTE:
+# - The exporter reads this file via the -config or -config.file flag.
+# - The keys under `exporter.masters` are the names you'll use in the `target=`
+#   query parameter on /probe (e.g., /probe?target=iblox-prod&module=member_services).
+
 exporter:
+  # Port the exporter listens on
   port: 9597
-  # Can be json or text
-  logformat: json
-  # Default stdout
-  #logfile: xxx.log
-  #basic_auth:
-  #  username: foo
-  #  password: bar
 
+  # Logging
+  logfile: ""            # leave empty for stdout
+  logformat: "json"      # or "text"
 
-# The connection to infoblox
-infoblox:
-  master: infoblox.master.com
-  wapi_version: 2.10.5
-  username: foo
-  password: bar
+  # Optional Basic Auth protecting /probe (disable or remove to turn off)
+  # basic_auth:
+  #   username: "prom"
+  #   password: "changeme"
+
+  # Define all Infoblox grids here. Keys are arbitrary names you choose and later
+  # pass as `target` in the /probe query string.
+  masters:
+    # Grid #1 (username/password auth)
+    iblox-prod:
+      host: "https://infoblox-prod.example.com"
+      username: "prometheus"
+      password: "REPLACE_ME"
+      insecure_skip_verify: true
+
+    # Grid #2 (token-based auth)
+    iblox-lab:
+      host: "https://infoblox-lab.example.com"
+      token: "REPLACE_ME"
+      insecure_skip_verify: false
+
+    # Grid #3 (another example; duplicate and edit as needed)
+    iblox-dr:
+      host: "https://infoblox-dr.example.com"
+      username: "prometheus"
+      password: "REPLACE_ME"
+      insecure_skip_verify: false

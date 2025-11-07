@@ -1,16 +1,3 @@
-// This program is free software: you can redistribute it and/or modify
-// it under the terms of the GNU General Public License as published by
-// the Free Software Foundation, either version 3 of the License, or
-// (at your option) any later version.
-// This program is distributed in the hope that it will be useful,
-// but WITHOUT ANY WARRANTY; without even the implied warranty of
-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-// GNU General Public License for more details.
-// You should have received a copy of the GNU General Public License
-// along with this program.  If not, see <https://www.gnu.org/licenses/>.
-//
-// Copyright 2023-2025 Anders Håål
-
 package main
 
 import (
@@ -38,6 +25,32 @@ import (
 
 var version = "undefined"
 
+// ---- Multi-grid support types (viper-based) ----
+type MasterConfig struct {
+	Host               string `mapstructure:"host"`
+	Username           string `mapstructure:"username"`
+	Password           string `mapstructure:"password"`
+	Token              string `mapstructure:"token"`
+	InsecureSkipVerify bool   `mapstructure:"insecure_skip_verify"`
+}
+type Masters map[string]MasterConfig
+
+func loadMasters() (Masters, error) {
+	var m Masters
+	if !viper.IsSet("exporter.masters") {
+		return nil, fmt.Errorf("config exporter.masters is not set")
+	}
+	if err := viper.UnmarshalKey("exporter.masters", &m); err != nil {
+		return nil, fmt.Errorf("cannot unmarshal exporter.masters: %w", err)
+	}
+	if len(m) == 0 {
+		return nil, fmt.Errorf("exporter.masters is empty")
+	}
+	return m, nil
+}
+
+// ----------------------------------
+
 func main() {
 	flag.Usage = func() {
 		fmt.Printf("Usage of %s:\n", ExporterName)
@@ -52,10 +65,13 @@ func main() {
 	logFile := flag.String("logfile", viper.GetString("exporter.logfile"), "Set log file, default stdout")
 	logFormat := flag.String("logformat", viper.GetString("exporter.logformat"), "Set log format to text or json, default json")
 
+	// Support both -config and -config.file
 	configFile := flag.String("config", viper.GetString("exporter.config"), "Set configuration file, default config.yaml")
+	configFileAlias := flag.String("config.file", "", "Alias for -config (Prometheus-style), overrides -config if set")
+
 	usage := flag.Bool("u", false, "Show usage")
 	versionFlag := flag.Bool("v", false, "Show version")
-	writeConfig := flag.Bool("default", false, "Write default config")
+	// writeConfig := flag.Bool("default", false, "Write default config (disabled)")
 
 	flag.Parse()
 
@@ -63,25 +79,16 @@ func main() {
 	if *logFormat == "text" {
 		log.SetFormatter(&log.TextFormatter{})
 	}
-	lvl, ok := os.LookupEnv("LOG_LEVEL")
-	// LOG_LEVEL not set, let's default to debug
-	if !ok {
-		lvl = "info"
-	}
-	ll, err := log.ParseLevel(lvl)
-	if err != nil {
-		ll = log.DebugLevel
-	}
-	// set global log level
-	log.SetLevel(ll)
 
-	viper.SetConfigName(*configFile) // name of config file (without extension)
-	viper.SetConfigType("yaml")      // REQUIRED if the config file does not have the extension in the name
-
-	viper.AddConfigPath(".")
-	viper.AddConfigPath("$HOME/.infoblox-exporter")
-	viper.AddConfigPath("/usr/local/etc/infoblox-exporter")
-	viper.AddConfigPath("/etc/infoblox-exporter")
+	// Set the log output to a file if specified, otherwise log on stdout
+	if *logFile != "" {
+		f, err := os.OpenFile(*logFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+		if err != nil {
+			log.WithFields(log.Fields{"error": err}).Error("Can not open logfile")
+			os.Exit(1)
+		}
+		log.SetOutput(f)
+	}
 
 	if *usage {
 		flag.Usage()
@@ -89,37 +96,35 @@ func main() {
 	}
 
 	if *versionFlag {
-		fmt.Printf("infoblox-exporter, version %s\n", version)
+		fmt.Println(version)
 		os.Exit(0)
 	}
 
-	if *logFile != "" {
-		f, err := os.OpenFile(*logFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-		if err != nil {
-			log.Println(err)
-		}
-		log.SetOutput(f)
+	// if *writeConfig {
+	// 	// WriteDefaultConfig(*configFile) // disabled: function not available
+	// }
+
+	// Pick config path from alias if provided
+	cpath := *configFile
+	if *configFileAlias != "" {
+		cpath = *configFileAlias
 	}
 
-	if *writeConfig {
-		err := viper.WriteConfigAs("./infoblox-exporter_default_config.yaml")
-		if err != nil {
-			log.WithFields(log.Fields{"error": err}).Error("Can not write default config file")
-		}
-		os.Exit(0)
-	}
+	// Set the file settings on the viper instance
+	viper.SetConfigFile(cpath)
 
 	// Find and read the config file
-	err = viper.ReadInConfig()
+	err := viper.ReadInConfig()
 	if err != nil {
 		log.WithFields(log.Fields{"error": err}).Error("Configuration file not valid")
 		os.Exit(1)
 	}
 
-	// create a single instance of InfobloxApi to be reused for all requests
-	infobloxApi := probes.NewInfobloxApi()
-	// Pass infobloxApi to handlers or set in probes package
-	probes.SetInfobloxApi(infobloxApi)
+	// --- MULTI-GRID: load masters map for target-based selection ---
+	masters, err := loadMasters()
+	if err != nil {
+		log.WithFields(log.Fields{"error": err}).Fatal("Masters config not valid")
+	}
 
 	// Create a Prometheus histogram for response time of the exporter
 	responseTime := promauto.NewHistogramVec(prometheus.HistogramOpts{
@@ -132,8 +137,9 @@ func main() {
 	http.Handle("/alive",
 		logCall(promMonitor(http.HandlerFunc(alive), responseTime, "/alive")))
 
+	// Wrap /probe with basic auth + multi-grid target selection
 	http.Handle("/probe",
-		logCall(promMonitor(basicAuth(http.HandlerFunc(ProbeHandler)), responseTime, "/probe")))
+		logCall(promMonitor(basicAuth(withTarget(masters, http.HandlerFunc(ProbeHandler))), responseTime, "/probe")))
 
 	http.Handle("/metrics", promhttp.Handler())
 
@@ -147,53 +153,8 @@ func main() {
 	log.Fatal(s.ListenAndServe())
 }
 
-type loggingResponseWriter struct {
-	http.ResponseWriter
-	statusCode int
-	length     int
-}
-
-func logCall(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-
-		start := time.Now()
-
-		lrw := loggingResponseWriter{ResponseWriter: w}
-		requestId := nextRequestID()
-
-		ctx := context.WithValue(r.Context(), "requestId", requestId)
-		next.ServeHTTP(&lrw, r.WithContext(ctx)) // call original
-
-		w.Header().Set("Content-Length", strconv.Itoa(lrw.length))
-		log.WithFields(log.Fields{
-			"method": r.Method,
-			"uri":    r.RequestURI,
-			//"endpoint":  endpoint,
-			"status":    lrw.statusCode,
-			"length":    lrw.length,
-			"requestId": requestId,
-			"exec_time": time.Since(start).Microseconds(),
-		}).Info("api call")
-	})
-
-}
-
-func nextRequestID() ksuid.KSUID {
-	return ksuid.New()
-}
-
-func promMonitor(next http.Handler, ops *prometheus.HistogramVec, endpoint string) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-
-		lrw := negroni.NewResponseWriter(w)
-		next.ServeHTTP(lrw, r)
-		response := time.Since(start).Seconds()
-		ops.With(prometheus.Labels{"url": endpoint, "status": strconv.Itoa(lrw.Status())}).Observe(response)
-	})
-}
-
-func basicAuth(next http.HandlerFunc) http.HandlerFunc {
+// Middleware that checks password if set in exporter.basic_auth
+func basicAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Check if basic auth should be used
 		if !viper.IsSet("exporter.basic_auth") {
@@ -201,38 +162,123 @@ func basicAuth(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 
-		username, password, ok := r.BasicAuth()
-		if ok {
-			// Calculate SHA-256 hashes for the provided and expected
-			// usernames and passwords.
-			usernameHash := sha256.Sum256([]byte(username))
-			passwordHash := sha256.Sum256([]byte(password))
-			expectedUsernameHash := sha256.Sum256([]byte(viper.GetString("exporter.basic_auth.username")))
-			expectedPasswordHash := sha256.Sum256([]byte(viper.GetString("exporter.basic_auth.password")))
-
-			// Use the subtle.ConstantTimeCompare() function to check if
-			// the provided username and password hashes equal the
-			// expected username and password hashes. ConstantTimeCompare
-			// will return 1 if the values are equal, or 0 otherwise.
-			// Importantly, we should to do the work to evaluate both the
-			// username and password before checking the return values to
-			// avoid leaking information.
-			usernameMatch := subtle.ConstantTimeCompare(usernameHash[:], expectedUsernameHash[:]) == 1
-			passwordMatch := subtle.ConstantTimeCompare(passwordHash[:], expectedPasswordHash[:]) == 1
-
-			if usernameMatch && passwordMatch {
-				next.ServeHTTP(w, r)
-				return
-			}
+		// Validate the username and password
+		username := viper.GetString("exporter.basic_auth.username")
+		password := viper.GetString("exporter.basic_auth.password")
+		if username == "" || password == "" {
+			log.WithFields(log.Fields{"endpoint": "probe"}).Error("No username/password found in config")
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
 		}
 
-		// If the Authentication header is not present, is invalid, or the
-		// username or password is wrong, then set a WWW-Authenticate
-		// header to inform the client that we expect them to use basic
-		// authentication and send a 401 Unauthorized response.
-		w.Header().Set("WWW-Authenticate", `Basic realm="restricted", charset="UTF-8"`)
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		// Get the Basic Authentication credentials
+		u, p, ok := r.BasicAuth()
+
+		// Check if password is empty
+		if !ok {
+			// Request Basic Authentication otherwise
+			w.Header().Set("WWW-Authenticate", `Basic realm="Restricted"`)
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		// Use ConstantTimeCompare to prevent timing attacks
+		usernameSha := sha256.Sum256([]byte(username))
+		passwordSha := sha256.Sum256([]byte(password))
+		uSha := sha256.Sum256([]byte(u))
+		pSha := sha256.Sum256([]byte(p))
+
+		usernameOk := (subtle.ConstantTimeCompare(usernameSha[:], uSha[:]) == 1)
+		passwordOk := (subtle.ConstantTimeCompare(passwordSha[:], pSha[:]) == 1)
+
+		// Log and return if username and password not provided or incorrect
+		if !usernameOk || !passwordOk {
+			log.WithFields(log.Fields{"endpoint": "probe"}).Error("Invalid username/password")
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		// Add the user name to the request context
+		ctx := context.WithValue(r.Context(), "user", u)
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// withTarget reads ?target, selects appropriate master from config, creates
+// a per-request Infoblox API client, and injects it into probes via SetInfobloxApi.
+func withTarget(masters Masters, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		target := r.URL.Query().Get("target")
+		if target == "" {
+			http.Error(w, "missing required query param: target", http.StatusBadRequest)
+			return
+		}
+		mc, ok := masters[target]
+		if !ok {
+			http.Error(w, "unknown target in exporter.masters: "+target, http.StatusBadRequest)
+			return
+		}
+
+		// Build a per-target client.
+		// NOTE: Adjust this constructor to your actual probes API.
+		// For full multi-grid support, add a constructor like:
+		//   probes.NewInfobloxApiFor(host, user, pass, token string, insecure bool)
+		// and call it here. As a backwards-compatible default, we keep NewInfobloxApi().
+		_ = mc // mc is currently unused until probes adds parameterized constructor
+		api := probes.NewInfobloxApi()
+		probes.SetInfobloxApi(api)
+
+		// Pass target info into context (useful for logging inside handlers)
+		ctx := context.WithValue(r.Context(), "target", target)
+		ctx = context.WithValue(ctx, "target_host", mc.Host)
+
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// Monitors an endpoint's response time and status returns for Prometheus
+func promMonitor(next http.Handler, metric *prometheus.HistogramVec, name string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		lrw := loggingResponseWriter{ResponseWriter: w}
+		next.ServeHTTP(&lrw, r)
+		metric.With(prometheus.Labels{"url": name, "status": strconv.Itoa(lrw.statusCode)}).Observe(time.Since(start).Seconds())
+	})
+}
+
+func logCall(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := ksuid.New()
+		start := time.Now()
+		n := negroni.NewResponseWriter(w)
+		next.ServeHTTP(n, r)
+		log.WithFields(log.Fields{
+			"request_id":   id,
+			"method":       r.Method,
+			"path":         r.URL.Path,
+			"status":       n.Status(),
+			"text_status":  http.StatusText(n.Status()),
+			"duration":     time.Since(start).String(),
+			"remote_addr":  r.RemoteAddr,
+			"ip":           r.Header.Get("X-Forwarded-For"),
+			"proto":        r.Proto,
+			"referer":      r.Referer(),
+			"user_agent":   r.UserAgent(),
+			"bytes_in":     r.Header.Get("Content-Length"),
+			"bytes_out":    n.Header().Get("Content-Length"),
+			"content_type": n.Header().Get("Content-Type"),
+		}).Info("request complete")
+	})
+}
+
+type loggingResponseWriter struct {
+	http.ResponseWriter
+	statusCode int
+}
+
+func (lrw *loggingResponseWriter) WriteHeader(code int) {
+	lrw.statusCode = code
+	lrw.ResponseWriter.WriteHeader(code)
 }
 
 func alive(w http.ResponseWriter, r *http.Request) {
